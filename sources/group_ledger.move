@@ -1,4 +1,4 @@
-/// Group expense ledger v2: expense-first netting (Splitwise-style) with
+/// Group expense ledger v3: expense-first netting (Splitwise-style) with
 /// asynchronous on-chain settlement in one coin type `T` (USDC in practice),
 /// governed by majority vote. There is no admin, only an `organizer` with
 /// no financial powers.
@@ -14,7 +14,12 @@
 /// - Expenses can be edited by their recorder or payer (exact reversal +
 ///   re-apply), or invalidated by majority vote (exact reversal).
 /// - Members join with single-use `Invite` objects that any member can mint,
-///   and can leave only at net exactly 0.
+///   and can leave only at net exactly 0. Expenses from an earlier membership
+///   of a member who left (even if they rejoined) stay locked.
+/// - Proposals take yes/no votes (changeable, retractable) and expire
+///   PROPOSAL_TTL_EPOCHS after creation.
+/// - A fully settled group can be archived by majority vote; it is then
+///   frozen (every mutating function aborts with EArchived).
 ///
 /// Core invariant (asserted after every state change):
 ///     sum(net_i) == pool_balance
@@ -53,6 +58,7 @@ const EExpenseInvalidated: u64 = 19;
 const EInvalidationPending: u64 = 20;
 const EPartyLeft: u64 = 21;
 const ENoSuchProposal: u64 = 22;
+/// Sender already cast this same vote.
 const EAlreadyApproved: u64 = 23;
 const ENoMajority: u64 = 24;
 const EWrongProposalKind: u64 = 25;
@@ -62,6 +68,13 @@ const EWrongGroup: u64 = 28;
 const EInviteExpired: u64 = 29;
 const ENonZeroNet: u64 = 30;
 const ELastMember: u64 = 31;
+const EArchived: u64 = 32;
+const EProposalExpired: u64 = 33;
+const ENotExpired: u64 = 34;
+const ENotRejected: u64 = 35;
+const ENoVote: u64 = 36;
+const EPoolNotEmpty: u64 = 37;
+const ENonZeroNets: u64 = 38;
 
 const MAX_U64: u128 = 18_446_744_073_709_551_615;
 /// Max participants per expense (the duplicate check is O(n^2)).
@@ -71,8 +84,25 @@ const MAX_MEMBERS: u64 = 256;
 /// Max simultaneously open proposals. Bounds the cleanup loop in `leave`.
 const MAX_OPEN_PROPOSALS: u64 = 64;
 
+/// Proposals expire this many epochs after creation.
+const PROPOSAL_TTL_EPOCHS: u64 = 30;
+
 const KIND_INVALIDATE: u8 = 0;
 const KIND_WITHDRAW: u8 = 1;
+const KIND_ARCHIVE: u8 = 2;
+
+// ProposalClosed.status values.
+const STATUS_CANCELLED: u8 = 0;
+const STATUS_EXECUTED: u8 = 1;
+const STATUS_REJECTED: u8 = 2;
+const STATUS_EXPIRED: u8 = 3;
+const STATUS_PROPOSER_LEFT: u8 = 4;
+const STATUS_ARCHIVED: u8 = 5;
+
+// VoteCast.vote values.
+const VOTE_NONE: u8 = 0;
+const VOTE_YES: u8 = 1;
+const VOTE_NO: u8 = 2;
 
 // === Objects ===
 
@@ -93,9 +123,12 @@ public struct Expense has drop, store {
     invalidated: bool,
     /// True while an invalidation proposal is open (edits are blocked).
     invalidation_pending: bool,
+    /// Group join sequence when the current effect was applied. A party whose
+    /// join sequence is >= this has left (and maybe rejoined) since: locked.
+    member_seq: u64,
 }
 
-/// A majority-vote proposal: invalidate an expense, or a withdrawal request.
+/// A majority-vote proposal: invalidate an expense, withdraw, or archive.
 public struct Proposal has drop, store {
     kind: u8,
     proposer: address,
@@ -103,8 +136,12 @@ public struct Proposal has drop, store {
     expense_id: u64,
     /// KIND_WITHDRAW only.
     amount: u64,
-    /// Members who approved (the proposer is included automatically).
-    approvals: vector<address>,
+    /// Yes voters (the proposer is included automatically).
+    yes: vector<address>,
+    /// No voters.
+    no: vector<address>,
+    /// First epoch in which the proposal is expired.
+    expires_epoch: u64,
 }
 
 /// Shared group ledger, generic over the settlement coin type.
@@ -114,6 +151,11 @@ public struct Group<phantom T> has key {
     organizer: address,
     members: vector<address>,
     nets: Table<address, Net>,
+    /// address -> join sequence number of the current membership.
+    joined: Table<address, u64>,
+    /// Next join sequence number (incremented on every join).
+    join_seq: u64,
+    archived: bool,
     pool: Balance<T>,
     total_credit: u128,
     total_debt: u128,
@@ -172,15 +214,20 @@ public struct ProposalCreated has copy, drop {
     proposer: address,
     expense_id: u64,
     amount: u64,
+    expires_epoch: u64,
 }
-public struct ProposalApproved has copy, drop {
+public struct VoteCast has copy, drop {
     group_id: ID,
     proposal_id: u64,
     voter: address,
-    approvals: u64,
+    /// VOTE_NONE (retracted), VOTE_YES or VOTE_NO.
+    vote: u8,
+    yes: u64,
+    no: u64,
     member_count: u64,
 }
-public struct ProposalClosed has copy, drop { group_id: ID, proposal_id: u64, executed: bool }
+public struct ProposalClosed has copy, drop { group_id: ID, proposal_id: u64, status: u8 }
+public struct GroupArchived has copy, drop { group_id: ID, proposal_id: u64 }
 public struct Deposited has copy, drop {
     group_id: ID,
     member: address,
@@ -209,6 +256,9 @@ public fun create_group<T>(name: String, initial_members: vector<address>, ctx: 
         organizer,
         members: vector[],
         nets: table::new(ctx),
+        joined: table::new(ctx),
+        join_seq: 0,
+        archived: false,
         pool: balance::zero(),
         total_credit: 0,
         total_debt: 0,
@@ -228,6 +278,7 @@ public fun create_group<T>(name: String, initial_members: vector<address>, ctx: 
 
 /// Any member mints a single-use invite. Transfer it to the invitee in the PTB.
 public fun create_invite<T>(group: &Group<T>, expires_epoch: Option<u64>, ctx: &mut TxContext): Invite {
+    assert_active(group);
     assert_member(group, ctx.sender());
     let invite = Invite { id: object::new(ctx), group_id: object::id(group), created_by: ctx.sender(), expires_epoch };
     event::emit(InviteCreated { group_id: object::id(group), invite_id: object::id(&invite), created_by: ctx.sender() });
@@ -236,6 +287,7 @@ public fun create_invite<T>(group: &Group<T>, expires_epoch: Option<u64>, ctx: &
 
 /// Invite holder joins at net 0. The invite is consumed (single use).
 public fun join<T>(group: &mut Group<T>, invite: Invite, ctx: &TxContext) {
+    assert_active(group);
     let Invite { id, group_id, created_by, expires_epoch } = invite;
     assert!(group_id == object::id(group), EWrongGroup);
     if (expires_epoch.is_some()) assert!(ctx.epoch() <= *expires_epoch.borrow(), EInviteExpired);
@@ -248,22 +300,22 @@ public fun join<T>(group: &mut Group<T>, invite: Invite, ctx: &TxContext) {
 /// leaver is the organizer, the role passes to the earliest-joined remaining
 /// member.
 public fun leave<T>(group: &mut Group<T>, ctx: &TxContext) {
+    assert_active(group);
     let who = ctx.sender();
     assert_member(group, who);
     assert!(group.nets[who].magnitude == 0, ENonZeroNet);
     assert!(group.members.length() > 1, ELastMember);
     group.nets.remove(who);
+    group.joined.remove(who);
     let (_, idx) = group.members.index_of(&who);
     group.members.remove(idx);
 
     let ids = group.open_proposals;
     ids.do!(|pid| {
         if (group.proposals[pid].proposer == who) {
-            close_proposal(group, pid, false);
+            close_proposal(group, pid, STATUS_PROPOSER_LEFT);
         } else {
-            let approvals = &mut group.proposals[pid].approvals;
-            let (found, i) = approvals.index_of(&who);
-            if (found) { approvals.remove(i); };
+            remove_vote(&mut group.proposals[pid], who);
         }
     });
 
@@ -278,6 +330,7 @@ public fun leave<T>(group: &mut Group<T>, ctx: &TxContext) {
 
 /// The organizer hands the role to another member.
 public fun transfer_organizer<T>(group: &mut Group<T>, to: address, ctx: &TxContext) {
+    assert_active(group);
     assert!(ctx.sender() == group.organizer, ENotOrganizer);
     assert_member(group, to);
     group.organizer = to;
@@ -288,6 +341,8 @@ fun insert_member<T>(group: &mut Group<T>, member: address, invited_by: address)
     assert!(!group.nets.contains(member), EAlreadyMember);
     assert!(group.members.length() < MAX_MEMBERS, EGroupFull);
     group.nets.add(member, Net { negative: false, magnitude: 0 });
+    group.joined.add(member, group.join_seq);
+    group.join_seq = group.join_seq + 1;
     group.members.push_back(member);
     event::emit(MemberJoined { group_id: object::id(group), member, invited_by });
 }
@@ -308,6 +363,7 @@ public fun add_expense<T>(
     description: String,
     ctx: &TxContext,
 ): u64 {
+    assert_active(group);
     let sender = ctx.sender();
     assert_member(group, sender);
     let shares = validate_split(group, payer, amount, &participants, exact_shares);
@@ -323,6 +379,7 @@ public fun add_expense<T>(
         description,
         invalidated: false,
         invalidation_pending: false,
+        member_seq: group.join_seq,
     });
     assert_invariant(group);
     event::emit(ExpenseRecorded {
@@ -341,7 +398,7 @@ public fun add_expense<T>(
 /// The recorder or payer of an expense edits it: the exact old effect is
 /// reversed, then the new one is applied (same validation as add_expense).
 /// Blocked if the expense is invalidated, has an open invalidation vote, or
-/// any original party has left.
+/// any original party has left since it was applied (even if they rejoined).
 public fun edit_expense<T>(
     group: &mut Group<T>,
     expense_id: u64,
@@ -352,6 +409,7 @@ public fun edit_expense<T>(
     description: String,
     ctx: &TxContext,
 ) {
+    assert_active(group);
     let sender = ctx.sender();
     assert_member(group, sender);
     assert!(group.expenses.contains(expense_id), ENoSuchExpense);
@@ -359,8 +417,8 @@ public fun edit_expense<T>(
     assert!(sender == e.recorded_by || sender == e.payer, ENotExpenseOwner);
     assert!(!e.invalidated, EExpenseInvalidated);
     assert!(!e.invalidation_pending, EInvalidationPending);
-    let (old_payer, old_amount, old_parts, old_shares) = (e.payer, e.amount, e.participants, e.shares);
-    assert_parties_present(group, old_payer, &old_parts);
+    let (old_payer, old_amount, old_parts, old_shares, seq) = (e.payer, e.amount, e.participants, e.shares, e.member_seq);
+    assert_parties_present(group, old_payer, &old_parts, seq);
 
     let shares = validate_split(group, payer, amount, &participants, exact_shares);
     apply_expense(group, old_payer, old_amount, &old_parts, &old_shares, true);
@@ -372,6 +430,7 @@ public fun edit_expense<T>(
     e.participants = participants;
     e.shares = shares;
     e.description = description;
+    e.member_seq = group.join_seq;
     assert_invariant(group);
     event::emit(ExpenseEdited {
         group_id: object::id(group),
@@ -448,85 +507,113 @@ fun apply_expense<T>(
     if (!reverse) apply_delta(group, payer, amount, false);
 }
 
-fun assert_parties_present<T>(group: &Group<T>, payer: address, participants: &vector<address>) {
-    assert!(group.nets.contains(payer), EPartyLeft);
-    participants.do_ref!(|p| assert!(group.nets.contains(*p), EPartyLeft));
+/// Every party must still be in the same membership as when the effect was
+/// applied: a member with joined sequence >= `seq` joined (or rejoined) later.
+fun assert_parties_present<T>(group: &Group<T>, payer: address, participants: &vector<address>, seq: u64) {
+    assert_same_membership(group, payer, seq);
+    participants.do_ref!(|p| assert_same_membership(group, *p, seq));
+}
+
+fun assert_same_membership<T>(group: &Group<T>, who: address, seq: u64) {
+    assert!(group.joined.contains(who) && group.joined[who] < seq, EPartyLeft);
 }
 
 // === Proposals (majority vote) ===
 
-/// Propose invalidating an expense. The proposer's approval counts.
+/// Propose invalidating an expense. The proposer automatically votes yes.
 public fun propose_invalidation<T>(group: &mut Group<T>, expense_id: u64, ctx: &TxContext): u64 {
+    assert_active(group);
     assert_member(group, ctx.sender());
     assert!(group.expenses.contains(expense_id), ENoSuchExpense);
     let e = &mut group.expenses[expense_id];
     assert!(!e.invalidated, EExpenseInvalidated);
     assert!(!e.invalidation_pending, EInvalidationPending);
     e.invalidation_pending = true;
-    new_proposal(group, KIND_INVALIDATE, expense_id, 0, ctx.sender())
+    new_proposal(group, KIND_INVALIDATE, expense_id, 0, ctx)
 }
 
 /// A member requests to withdraw `amount` (<= current credit). Majority
-/// approval is required before execute_withdrawal.
+/// approval is always required before execute_withdrawal.
 public fun request_withdrawal<T>(group: &mut Group<T>, amount: u64, ctx: &TxContext): u64 {
+    assert_active(group);
     assert_member(group, ctx.sender());
     assert!(amount > 0, EZeroAmount);
     assert!(amount <= credit_of(group, ctx.sender()), EWithdrawExceedsCredit);
-    new_proposal(group, KIND_WITHDRAW, 0, amount, ctx.sender())
+    new_proposal(group, KIND_WITHDRAW, 0, amount, ctx)
 }
 
-/// A member approves an open proposal (one vote per member).
-public fun approve<T>(group: &mut Group<T>, proposal_id: u64, ctx: &TxContext) {
+/// Propose archiving the group (see execute_archive).
+public fun propose_archive<T>(group: &mut Group<T>, ctx: &TxContext): u64 {
+    assert_active(group);
+    assert_member(group, ctx.sender());
+    new_proposal(group, KIND_ARCHIVE, 0, 0, ctx)
+}
+
+/// Cast or change a vote (`approve` = yes/no). One vote per member; casting
+/// the same vote twice aborts with EAlreadyApproved.
+public fun vote<T>(group: &mut Group<T>, proposal_id: u64, approve: bool, ctx: &TxContext) {
     let voter = ctx.sender();
-    assert_member(group, voter);
-    assert!(group.proposals.contains(proposal_id), ENoSuchProposal);
+    assert_open_for_voting(group, proposal_id, voter, ctx);
     let p = &mut group.proposals[proposal_id];
-    assert!(!p.approvals.contains(&voter), EAlreadyApproved);
-    p.approvals.push_back(voter);
-    let approvals = p.approvals.length();
-    event::emit(ProposalApproved {
-        group_id: object::id(group),
-        proposal_id,
-        voter,
-        approvals,
-        member_count: group.members.length(),
-    });
+    let same = if (approve) p.yes.contains(&voter) else p.no.contains(&voter);
+    assert!(!same, EAlreadyApproved);
+    remove_vote(p, voter);
+    if (approve) p.yes.push_back(voter) else p.no.push_back(voter);
+    emit_vote(group, proposal_id, voter, if (approve) VOTE_YES else VOTE_NO);
+}
+
+/// Retract a vote (yes or no). Aborts with ENoVote if the sender had none.
+public fun retract_vote<T>(group: &mut Group<T>, proposal_id: u64, ctx: &TxContext) {
+    let voter = ctx.sender();
+    assert_open_for_voting(group, proposal_id, voter, ctx);
+    assert!(remove_vote(&mut group.proposals[proposal_id], voter), ENoVote);
+    emit_vote(group, proposal_id, voter, VOTE_NONE);
 }
 
 /// The proposer cancels their own open proposal.
 public fun cancel_proposal<T>(group: &mut Group<T>, proposal_id: u64, ctx: &TxContext) {
+    assert_active(group);
     assert!(group.proposals.contains(proposal_id), ENoSuchProposal);
     assert!(group.proposals[proposal_id].proposer == ctx.sender(), ENotProposer);
-    close_proposal(group, proposal_id, false);
+    close_proposal(group, proposal_id, STATUS_CANCELLED);
 }
 
-/// Anyone executes an approved invalidation: the exact recorded effect is
-/// reversed and the expense is marked invalidated (once only).
-public fun execute_invalidation<T>(group: &mut Group<T>, proposal_id: u64) {
-    assert!(group.proposals.contains(proposal_id), ENoSuchProposal);
-    let p = &group.proposals[proposal_id];
-    assert!(p.kind == KIND_INVALIDATE, EWrongProposalKind);
-    assert!(has_majority(group, proposal_id), ENoMajority);
-    let expense_id = p.expense_id;
+/// Anyone closes a proposal that has been rejected (no * 2 >= members).
+public fun reject_proposal<T>(group: &mut Group<T>, proposal_id: u64) {
+    assert_active(group);
+    assert!(is_rejected(group, proposal_id), ENotRejected);
+    close_proposal(group, proposal_id, STATUS_REJECTED);
+}
+
+/// Anyone closes an expired proposal, freeing its slot.
+public fun close_expired<T>(group: &mut Group<T>, proposal_id: u64, ctx: &TxContext) {
+    assert_active(group);
+    assert!(is_expired(group, proposal_id, ctx), ENotExpired);
+    close_proposal(group, proposal_id, STATUS_EXPIRED);
+}
+
+/// Anyone executes an approved, unexpired invalidation: the exact recorded
+/// effect is reversed and the expense is marked invalidated (once only).
+public fun execute_invalidation<T>(group: &mut Group<T>, proposal_id: u64, ctx: &TxContext) {
+    assert_executable(group, proposal_id, KIND_INVALIDATE, ctx);
+    let expense_id = group.proposals[proposal_id].expense_id;
     let e = &group.expenses[expense_id];
-    let (payer, amount, parts, shares) = (e.payer, e.amount, e.participants, e.shares);
-    assert_parties_present(group, payer, &parts);
+    let (payer, amount, parts, shares, seq) = (e.payer, e.amount, e.participants, e.shares, e.member_seq);
+    assert_parties_present(group, payer, &parts, seq);
     apply_expense(group, payer, amount, &parts, &shares, true);
-    close_proposal(group, proposal_id, true);
+    close_proposal(group, proposal_id, STATUS_EXECUTED);
     group.expenses[expense_id].invalidated = true;
     assert_invariant(group);
     event::emit(ExpenseInvalidated { group_id: object::id(group), expense_id, proposal_id });
 }
 
-/// The requester executes an approved withdrawal. The amount is re-checked
-/// against current credit and the pool balance.
+/// The requester executes an approved, unexpired withdrawal. The amount is
+/// re-checked against current credit and the pool balance.
 public fun execute_withdrawal<T>(group: &mut Group<T>, proposal_id: u64, ctx: &mut TxContext): Coin<T> {
     let who = ctx.sender();
-    assert!(group.proposals.contains(proposal_id), ENoSuchProposal);
+    assert_executable(group, proposal_id, KIND_WITHDRAW, ctx);
     let p = &group.proposals[proposal_id];
-    assert!(p.kind == KIND_WITHDRAW, EWrongProposalKind);
     assert!(p.proposer == who, ENotProposer);
-    assert!(has_majority(group, proposal_id), ENoMajority);
     let amount = p.amount;
     assert!(amount <= credit_of(group, who), EWithdrawExceedsCredit);
     assert!(amount <= group.pool.value(), EInsufficientPool);
@@ -534,7 +621,7 @@ public fun execute_withdrawal<T>(group: &mut Group<T>, proposal_id: u64, ctx: &m
     apply_delta(group, who, amount, true);
     let out = coin::take(&mut group.pool, amount, ctx);
     group.total_withdrawn = group.total_withdrawn + (amount as u128);
-    close_proposal(group, proposal_id, true);
+    close_proposal(group, proposal_id, STATUS_EXECUTED);
     assert_invariant(group);
     event::emit(Withdrawn {
         group_id: object::id(group),
@@ -547,22 +634,76 @@ public fun execute_withdrawal<T>(group: &mut Group<T>, proposal_id: u64, ctx: &m
     out
 }
 
-fun new_proposal<T>(group: &mut Group<T>, kind: u8, expense_id: u64, amount: u64, proposer: address): u64 {
+/// Anyone executes an approved, unexpired archive proposal. Re-checks that the
+/// pool is empty and every net is 0. All other open proposals are closed and
+/// the group is frozen; views keep working.
+public fun execute_archive<T>(group: &mut Group<T>, proposal_id: u64, ctx: &TxContext) {
+    assert_executable(group, proposal_id, KIND_ARCHIVE, ctx);
+    assert!(group.pool.value() == 0, EPoolNotEmpty);
+    assert!(group.total_credit == 0 && group.total_debt == 0, ENonZeroNets);
+    close_proposal(group, proposal_id, STATUS_EXECUTED);
+    let ids = group.open_proposals;
+    ids.do!(|pid| close_proposal(group, pid, STATUS_ARCHIVED));
+    group.archived = true;
+    assert_invariant(group);
+    event::emit(GroupArchived { group_id: object::id(group), proposal_id });
+}
+
+fun new_proposal<T>(group: &mut Group<T>, kind: u8, expense_id: u64, amount: u64, ctx: &TxContext): u64 {
     assert!(group.open_proposals.length() < MAX_OPEN_PROPOSALS, ETooManyProposals);
+    let proposer = ctx.sender();
     let proposal_id = group.proposal_count;
     group.proposal_count = proposal_id + 1;
-    group.proposals.add(proposal_id, Proposal { kind, proposer, expense_id, amount, approvals: vector[proposer] });
+    let expires_epoch = ctx.epoch() + PROPOSAL_TTL_EPOCHS;
+    group.proposals.add(proposal_id, Proposal { kind, proposer, expense_id, amount, yes: vector[proposer], no: vector[], expires_epoch });
     group.open_proposals.push_back(proposal_id);
-    event::emit(ProposalCreated { group_id: object::id(group), proposal_id, kind, proposer, expense_id, amount });
+    event::emit(ProposalCreated { group_id: object::id(group), proposal_id, kind, proposer, expense_id, amount, expires_epoch });
     proposal_id
 }
 
-fun close_proposal<T>(group: &mut Group<T>, proposal_id: u64, executed: bool) {
+fun close_proposal<T>(group: &mut Group<T>, proposal_id: u64, status: u8) {
     let p = group.proposals.remove(proposal_id);
     let (_, i) = group.open_proposals.index_of(&proposal_id);
     group.open_proposals.remove(i);
     if (p.kind == KIND_INVALIDATE) group.expenses[p.expense_id].invalidation_pending = false;
-    event::emit(ProposalClosed { group_id: object::id(group), proposal_id, executed });
+    event::emit(ProposalClosed { group_id: object::id(group), proposal_id, status });
+}
+
+/// Remove `who`'s vote of either kind. Returns true if there was one.
+fun remove_vote(p: &mut Proposal, who: address): bool {
+    let (in_yes, i) = p.yes.index_of(&who);
+    if (in_yes) { p.yes.remove(i); return true };
+    let (in_no, j) = p.no.index_of(&who);
+    if (in_no) { p.no.remove(j); return true };
+    false
+}
+
+fun assert_open_for_voting<T>(group: &Group<T>, proposal_id: u64, voter: address, ctx: &TxContext) {
+    assert_active(group);
+    assert_member(group, voter);
+    assert!(group.proposals.contains(proposal_id), ENoSuchProposal);
+    assert!(!is_expired(group, proposal_id, ctx), EProposalExpired);
+}
+
+fun assert_executable<T>(group: &Group<T>, proposal_id: u64, kind: u8, ctx: &TxContext) {
+    assert_active(group);
+    assert!(group.proposals.contains(proposal_id), ENoSuchProposal);
+    assert!(group.proposals[proposal_id].kind == kind, EWrongProposalKind);
+    assert!(!is_expired(group, proposal_id, ctx), EProposalExpired);
+    assert!(has_majority(group, proposal_id), ENoMajority);
+}
+
+fun emit_vote<T>(group: &Group<T>, proposal_id: u64, voter: address, vote: u8) {
+    let p = &group.proposals[proposal_id];
+    event::emit(VoteCast {
+        group_id: object::id(group),
+        proposal_id,
+        voter,
+        vote,
+        yes: p.yes.length(),
+        no: p.no.length(),
+        member_count: group.members.length(),
+    });
 }
 
 // === Deposits ===
@@ -570,6 +711,7 @@ fun close_proposal<T>(group: &mut Group<T>, proposal_id: u64, executed: bool) {
 /// Any member deposits any positive amount. Their net rises by the coin
 /// value; going past zero is a prepayment (credit).
 public fun deposit<T>(group: &mut Group<T>, payment: Coin<T>, ctx: &TxContext) {
+    assert_active(group);
     let who = ctx.sender();
     assert_member(group, who);
     let amount = payment.value();
@@ -635,6 +777,8 @@ public fun net_magnitude(n: &Net): u64 { n.magnitude }
 
 fun assert_member<T>(group: &Group<T>, who: address) { assert!(group.nets.contains(who), ENotMember); }
 
+fun assert_active<T>(group: &Group<T>) { assert!(!group.archived, EArchived); }
+
 fun assert_invariant<T>(group: &Group<T>) {
     assert!(
         group.total_credit >= group.total_debt &&
@@ -650,6 +794,8 @@ public fun organizer<T>(group: &Group<T>): address { group.organizer }
 public fun members<T>(group: &Group<T>): vector<address> { group.members }
 public fun member_count<T>(group: &Group<T>): u64 { group.members.length() }
 public fun is_member<T>(group: &Group<T>, who: address): bool { group.nets.contains(who) }
+public fun is_archived<T>(group: &Group<T>): bool { group.archived }
+public fun proposal_ttl_epochs(): u64 { PROPOSAL_TTL_EPOCHS }
 
 /// Signed net of a member. Aborts with ENotMember for non-members.
 public fun net_of<T>(group: &Group<T>, who: address): Net {
@@ -695,17 +841,29 @@ public fun expense_split<T>(group: &Group<T>, expense_id: u64): (vector<address>
     (e.participants, e.shares)
 }
 
-/// (kind, proposer, expense_id, amount, approvals)
-public fun proposal_info<T>(group: &Group<T>, proposal_id: u64): (u8, address, u64, u64, vector<address>) {
+/// (kind, proposer, expense_id, amount, yes voters, no voters, expires_epoch)
+public fun proposal_info<T>(group: &Group<T>, proposal_id: u64): (u8, address, u64, u64, vector<address>, vector<address>, u64) {
     assert!(group.proposals.contains(proposal_id), ENoSuchProposal);
     let p = &group.proposals[proposal_id];
-    (p.kind, p.proposer, p.expense_id, p.amount, p.approvals)
+    (p.kind, p.proposer, p.expense_id, p.amount, p.yes, p.no, p.expires_epoch)
 }
 
-/// Strict majority of the current members: approvals * 2 > member_count.
+/// Passes: yes * 2 > current member count.
 public fun has_majority<T>(group: &Group<T>, proposal_id: u64): bool {
     assert!(group.proposals.contains(proposal_id), ENoSuchProposal);
-    group.proposals[proposal_id].approvals.length() * 2 > group.members.length()
+    group.proposals[proposal_id].yes.length() * 2 > group.members.length()
+}
+
+/// Rejected: no * 2 >= current member count (yes can no longer reach a majority).
+public fun is_rejected<T>(group: &Group<T>, proposal_id: u64): bool {
+    assert!(group.proposals.contains(proposal_id), ENoSuchProposal);
+    group.proposals[proposal_id].no.length() * 2 >= group.members.length()
+}
+
+/// Expired: current epoch >= expires_epoch.
+public fun is_expired<T>(group: &Group<T>, proposal_id: u64, ctx: &TxContext): bool {
+    assert!(group.proposals.contains(proposal_id), ENoSuchProposal);
+    ctx.epoch() >= group.proposals[proposal_id].expires_epoch
 }
 
 public fun invite_group_id(invite: &Invite): ID { invite.group_id }

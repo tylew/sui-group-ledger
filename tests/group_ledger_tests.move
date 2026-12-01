@@ -68,11 +68,55 @@ fun propose_inval(s: &mut Scenario, sender: address, expense_id: u64): u64 {
     id
 }
 
-fun approve(s: &mut Scenario, sender: address, pid: u64) {
+fun vote(s: &mut Scenario, sender: address, pid: u64, yes: bool) {
     s.next_tx(sender);
     let mut g = s.take_shared<Group<USDC>>();
-    gl::approve(&mut g, pid, s.ctx());
+    gl::vote(&mut g, pid, yes, s.ctx());
     ts::return_shared(g);
+}
+
+fun approve(s: &mut Scenario, sender: address, pid: u64) { vote(s, sender, pid, true) }
+
+fun retract(s: &mut Scenario, sender: address, pid: u64) {
+    s.next_tx(sender);
+    let mut g = s.take_shared<Group<USDC>>();
+    gl::retract_vote(&mut g, pid, s.ctx());
+    ts::return_shared(g);
+}
+
+fun reject(s: &mut Scenario, sender: address, pid: u64) {
+    s.next_tx(sender);
+    let mut g = s.take_shared<Group<USDC>>();
+    gl::reject_proposal(&mut g, pid);
+    ts::return_shared(g);
+}
+
+fun propose_archive(s: &mut Scenario, sender: address): u64 {
+    s.next_tx(sender);
+    let mut g = s.take_shared<Group<USDC>>();
+    let id = gl::propose_archive(&mut g, s.ctx());
+    ts::return_shared(g);
+    id
+}
+
+fun exec_archive(s: &mut Scenario, sender: address, pid: u64) {
+    s.next_tx(sender);
+    let mut g = s.take_shared<Group<USDC>>();
+    gl::execute_archive(&mut g, pid, s.ctx());
+    ts::return_shared(g);
+}
+
+fun advance_epochs(s: &mut Scenario, n: u64) {
+    let mut i = 0;
+    while (i < n) { s.next_epoch(ALICE); i = i + 1; };
+}
+
+fun is_open(s: &mut Scenario, pid: u64): bool {
+    s.next_tx(ALICE);
+    let g = s.take_shared<Group<USDC>>();
+    let open = gl::open_proposals(&g).contains(&pid);
+    ts::return_shared(g);
+    open
 }
 
 fun cancel(s: &mut Scenario, sender: address, pid: u64) {
@@ -85,7 +129,7 @@ fun cancel(s: &mut Scenario, sender: address, pid: u64) {
 fun exec_inval(s: &mut Scenario, sender: address, pid: u64) {
     s.next_tx(sender);
     let mut g = s.take_shared<Group<USDC>>();
-    gl::execute_invalidation(&mut g, pid);
+    gl::execute_invalidation(&mut g, pid, s.ctx());
     ts::return_shared(g);
 }
 
@@ -900,12 +944,16 @@ fun leave_drops_votes_and_proposals() {
     let wr = request(&mut s, ALICE, 100);
     approve(&mut s, DAVE, wr);
     let inv = propose_inval(&mut s, DAVE, e);
+    let ar = propose_archive(&mut s, BOB);
+    vote(&mut s, DAVE, ar, false);
     leave(&mut s, DAVE);
     s.next_tx(ALICE);
     let g = s.take_shared<Group<USDC>>();
-    let (_, _, _, _, approvals) = gl::proposal_info(&g, wr);
-    assert!(approvals == vector[ALICE]);
-    assert!(gl::open_proposals(&g) == vector[wr]);
+    let (_, _, _, _, yes, no, _) = gl::proposal_info(&g, wr);
+    assert!(yes == vector[ALICE] && no == vector[]);
+    assert!(gl::open_proposals(&g) == vector[wr, ar]);
+    let (_, _, _, _, _, no, _) = gl::proposal_info(&g, ar);
+    assert!(no == vector[]);
     let (_, _, _, _, pending) = gl::expense_info(&g, e);
     assert!(!pending);
     ts::return_shared(g);
@@ -1002,4 +1050,413 @@ fun net_add_overflow() {
 #[test, expected_failure(abort_code = gl::EOverflow)]
 fun net_sub_overflow() {
     gl::net_sub(gl::net_new(true, MAX), 1);
+}
+
+// === Yes / no votes ===
+
+#[test]
+fun change_and_retract_votes() {
+    let mut s = setup();
+    expense(&mut s, ALICE, ALICE, 300, abc(), vector[]);
+    let pid = propose_inval(&mut s, BOB, 0);
+    vote(&mut s, CAROL, pid, false);
+    vote(&mut s, CAROL, pid, true); // change no -> yes
+    s.next_tx(ALICE);
+    {
+        let g = s.take_shared<Group<USDC>>();
+        let (_, _, _, _, yes, no, _) = gl::proposal_info(&g, pid);
+        assert!(yes == vector[BOB, CAROL] && no == vector[]);
+        assert!(gl::has_majority(&g, pid));
+        ts::return_shared(g);
+    };
+    retract(&mut s, CAROL, pid);
+    s.next_tx(ALICE);
+    {
+        let g = s.take_shared<Group<USDC>>();
+        let (_, _, _, _, yes, no, _) = gl::proposal_info(&g, pid);
+        assert!(yes == vector[BOB] && no == vector[]);
+        assert!(!gl::has_majority(&g, pid));
+        ts::return_shared(g);
+    };
+    // The proposer may also switch to no.
+    vote(&mut s, BOB, pid, false);
+    s.next_tx(ALICE);
+    let g = s.take_shared<Group<USDC>>();
+    let (_, _, _, _, yes, no, _) = gl::proposal_info(&g, pid);
+    assert!(yes == vector[] && no == vector[BOB]);
+    ts::return_shared(g);
+    s.end();
+}
+
+#[test, expected_failure(abort_code = gl::ENoVote)]
+fun retract_without_vote_fails() {
+    let mut s = setup();
+    expense(&mut s, ALICE, ALICE, 300, abc(), vector[]);
+    let pid = propose_inval(&mut s, BOB, 0);
+    retract(&mut s, CAROL, pid);
+    abort 0
+}
+
+#[test, expected_failure(abort_code = gl::EAlreadyApproved)]
+fun same_no_vote_twice_fails() {
+    let mut s = setup();
+    expense(&mut s, ALICE, ALICE, 300, abc(), vector[]);
+    let pid = propose_inval(&mut s, BOB, 0);
+    vote(&mut s, CAROL, pid, false);
+    vote(&mut s, CAROL, pid, false);
+    abort 0
+}
+
+#[test]
+fun no_votes_reject_proposal() {
+    let mut s = setup();
+    let e = expense(&mut s, ALICE, ALICE, 300, abc(), vector[]);
+    let pid = propose_inval(&mut s, BOB, e);
+    vote(&mut s, ALICE, pid, false);
+    vote(&mut s, CAROL, pid, false); // 2 * 2 >= 3
+    reject(&mut s, EVE, pid); // anyone may close it
+    assert!(!is_open(&mut s, pid));
+    // Rejection clears the pending flag: edit works again.
+    edit(&mut s, ALICE, e, ALICE, 60, abc(), vector[]);
+    check(&mut s, ALICE, false, 40);
+    s.end();
+}
+
+#[test]
+/// In a 4-member group a 2-2 tie is a rejection.
+fun tie_is_rejection_in_even_group() {
+    let mut s = setup();
+    invite_and_join(&mut s, ALICE, DAVE);
+    deposit(&mut s, ALICE, 10);
+    let pid = request(&mut s, ALICE, 10);
+    approve(&mut s, BOB, pid);
+    vote(&mut s, CAROL, pid, false);
+    vote(&mut s, DAVE, pid, false);
+    s.next_tx(ALICE);
+    {
+        let g = s.take_shared<Group<USDC>>();
+        assert!(!gl::has_majority(&g, pid) && gl::is_rejected(&g, pid));
+        ts::return_shared(g);
+    };
+    reject(&mut s, ALICE, pid);
+    assert!(!is_open(&mut s, pid));
+    s.end();
+}
+
+#[test, expected_failure(abort_code = gl::ENotRejected)]
+fun reject_requires_enough_no_votes() {
+    let mut s = setup();
+    expense(&mut s, ALICE, ALICE, 300, abc(), vector[]);
+    let pid = propose_inval(&mut s, BOB, 0);
+    vote(&mut s, CAROL, pid, false); // 1 * 2 < 3
+    reject(&mut s, ALICE, pid);
+    abort 0
+}
+
+#[test, expected_failure(abort_code = gl::ENoMajority)]
+/// No votes don't count toward the yes majority.
+fun no_votes_do_not_pass() {
+    let mut s = setup();
+    expense(&mut s, ALICE, ALICE, 300, abc(), vector[]);
+    let pid = propose_inval(&mut s, BOB, 0);
+    vote(&mut s, CAROL, pid, false);
+    exec_inval(&mut s, BOB, pid);
+    abort 0
+}
+
+// === Expiry ===
+
+#[test]
+fun proposal_still_valid_before_expiry() {
+    let mut s = setup();
+    deposit(&mut s, ALICE, 10);
+    let pid = request(&mut s, ALICE, 10);
+    advance_epochs(&mut s, gl::proposal_ttl_epochs() - 1);
+    approve(&mut s, BOB, pid);
+    exec_withdraw(&mut s, ALICE, pid, 10);
+    s.end();
+}
+
+#[test, expected_failure(abort_code = gl::EProposalExpired)]
+fun expired_proposal_cannot_execute() {
+    let mut s = setup();
+    deposit(&mut s, ALICE, 10);
+    let pid = request(&mut s, ALICE, 10);
+    approve(&mut s, BOB, pid);
+    advance_epochs(&mut s, 30);
+    exec_withdraw(&mut s, ALICE, pid, 10);
+    abort 0
+}
+
+#[test, expected_failure(abort_code = gl::EProposalExpired)]
+fun expired_proposal_cannot_be_voted() {
+    let mut s = setup();
+    expense(&mut s, ALICE, ALICE, 300, abc(), vector[]);
+    let pid = propose_inval(&mut s, BOB, 0);
+    advance_epochs(&mut s, 30);
+    approve(&mut s, CAROL, pid);
+    abort 0
+}
+
+#[test]
+fun anyone_closes_expired_proposal() {
+    let mut s = setup();
+    let e = expense(&mut s, ALICE, ALICE, 300, abc(), vector[]);
+    let pid = propose_inval(&mut s, BOB, e);
+    s.next_tx(ALICE);
+    {
+        let g = s.take_shared<Group<USDC>>();
+        let (_, _, _, _, _, _, expires) = gl::proposal_info(&g, pid);
+        assert!(expires == 30);
+        ts::return_shared(g);
+    };
+    advance_epochs(&mut s, 30);
+    s.next_tx(EVE);
+    {
+        let mut g = s.take_shared<Group<USDC>>();
+        gl::close_expired(&mut g, pid, s.ctx());
+        ts::return_shared(g);
+    };
+    assert!(!is_open(&mut s, pid));
+    // The expense is editable again.
+    edit(&mut s, ALICE, e, ALICE, 60, abc(), vector[]);
+    s.end();
+}
+
+#[test, expected_failure(abort_code = gl::ENotExpired)]
+fun cannot_close_unexpired_proposal() {
+    let mut s = setup();
+    expense(&mut s, ALICE, ALICE, 300, abc(), vector[]);
+    let pid = propose_inval(&mut s, BOB, 0);
+    advance_epochs(&mut s, 29);
+    s.next_tx(EVE);
+    let mut g = s.take_shared<Group<USDC>>();
+    gl::close_expired(&mut g, pid, s.ctx());
+    abort 0
+}
+
+// === Rejoin lock ===
+
+/// BOB is in expense 0, settles, leaves, then rejoins through an invite.
+fun rejoin_setup(): Scenario {
+    let mut s = setup();
+    expense(&mut s, ALICE, ALICE, 100, vector[ALICE, BOB], vector[]);
+    deposit(&mut s, BOB, 50);
+    leave(&mut s, BOB);
+    invite_and_join(&mut s, CAROL, BOB);
+    check(&mut s, BOB, false, 0);
+    s
+}
+
+#[test, expected_failure(abort_code = gl::EPartyLeft)]
+fun rejoined_member_old_expense_not_invalidatable() {
+    let mut s = rejoin_setup();
+    let pid = propose_inval(&mut s, CAROL, 0);
+    approve(&mut s, ALICE, pid);
+    exec_inval(&mut s, CAROL, pid);
+    abort 0
+}
+
+#[test, expected_failure(abort_code = gl::EPartyLeft)]
+fun rejoined_member_old_expense_not_editable() {
+    let mut s = rejoin_setup();
+    edit(&mut s, ALICE, 0, ALICE, 50, vector[ALICE, BOB], vector[]);
+    abort 0
+}
+
+#[test]
+fun rejoined_member_new_expenses_unlocked() {
+    let mut s = rejoin_setup();
+    let e = expense(&mut s, ALICE, ALICE, 90, abc(), vector[]);
+    edit(&mut s, ALICE, e, ALICE, 60, abc(), vector[]);
+    let pid = propose_inval(&mut s, BOB, e);
+    approve(&mut s, CAROL, pid);
+    exec_inval(&mut s, BOB, pid);
+    check(&mut s, ALICE, false, 50); // only expense 0 remains (+50)
+    check(&mut s, BOB, false, 0);
+    s.end();
+}
+
+#[test]
+/// Editing an expense to include a newer member re-snapshots its membership,
+/// so it stays invalidatable.
+fun edit_resnapshots_membership() {
+    let mut s = setup();
+    let e = expense(&mut s, ALICE, ALICE, 90, abc(), vector[]);
+    invite_and_join(&mut s, ALICE, DAVE);
+    edit(&mut s, ALICE, e, ALICE, 80, vector[ALICE, BOB, CAROL, DAVE], vector[]);
+    check(&mut s, DAVE, true, 20);
+    let pid = propose_inval(&mut s, DAVE, e);
+    approve(&mut s, BOB, pid);
+    approve(&mut s, CAROL, pid);
+    exec_inval(&mut s, DAVE, pid);
+    check(&mut s, DAVE, false, 0);
+    check(&mut s, ALICE, false, 0);
+    s.end();
+}
+
+// === Archive ===
+
+/// Dinner, full settlement, everyone at 0 with an empty pool.
+fun settled_setup(): Scenario {
+    let mut s = setup();
+    expense(&mut s, ALICE, ALICE, 300, abc(), vector[]);
+    deposit(&mut s, BOB, 100);
+    deposit(&mut s, CAROL, 100);
+    let w = request(&mut s, ALICE, 200);
+    approve(&mut s, BOB, w);
+    exec_withdraw(&mut s, ALICE, w, 200);
+    s
+}
+
+fun archive_settled(): Scenario {
+    let mut s = settled_setup();
+    let pid = propose_archive(&mut s, CAROL);
+    approve(&mut s, BOB, pid);
+    exec_archive(&mut s, EVE, pid);
+    s
+}
+
+#[test]
+fun archive_settled_group() {
+    let mut s = settled_setup();
+    // An unrelated open proposal is closed by the archive.
+    let other = propose_inval(&mut s, ALICE, 0);
+    let pid = propose_archive(&mut s, CAROL);
+    approve(&mut s, BOB, pid);
+    exec_archive(&mut s, EVE, pid);
+    s.next_tx(ALICE);
+    let g = s.take_shared<Group<USDC>>();
+    assert!(gl::is_archived(&g));
+    assert!(gl::open_proposals(&g).is_empty());
+    assert!(!gl::open_proposals(&g).contains(&other));
+    // Views still work.
+    assert!(gl::members(&g) == abc());
+    assert!(gl::credit_of(&g, ALICE) == 0 && gl::pool_balance(&g) == 0);
+    let (_, _, _, inval, pending) = gl::expense_info(&g, 0);
+    assert!(!inval && !pending);
+    assert!(gl::check_invariant_for_testing(&g));
+    ts::return_shared(g);
+    s.end();
+}
+
+#[test, expected_failure(abort_code = gl::ENonZeroNets)]
+fun archive_fails_with_nonzero_nets() {
+    let mut s = setup();
+    expense(&mut s, ALICE, ALICE, 300, abc(), vector[]);
+    let pid = propose_archive(&mut s, ALICE);
+    approve(&mut s, BOB, pid);
+    exec_archive(&mut s, ALICE, pid);
+    abort 0
+}
+
+#[test, expected_failure(abort_code = gl::EPoolNotEmpty)]
+fun archive_fails_with_nonzero_pool() {
+    let mut s = setup();
+    deposit(&mut s, BOB, 5); // prepaid credit sits in the pool
+    let pid = propose_archive(&mut s, ALICE);
+    approve(&mut s, CAROL, pid);
+    exec_archive(&mut s, ALICE, pid);
+    abort 0
+}
+
+#[test, expected_failure(abort_code = gl::ENoMajority)]
+fun archive_fails_without_majority() {
+    let mut s = settled_setup();
+    let pid = propose_archive(&mut s, ALICE);
+    vote(&mut s, BOB, pid, false);
+    exec_archive(&mut s, ALICE, pid);
+    abort 0
+}
+
+#[test, expected_failure(abort_code = gl::ENonZeroNets)]
+/// Approved while settled, but a new expense lands before execution.
+fun archive_rechecks_at_execution() {
+    let mut s = settled_setup();
+    let pid = propose_archive(&mut s, ALICE);
+    approve(&mut s, BOB, pid);
+    expense(&mut s, CAROL, CAROL, 30, abc(), vector[]);
+    exec_archive(&mut s, ALICE, pid);
+    abort 0
+}
+
+#[test, expected_failure(abort_code = gl::EArchived)]
+fun archived_rejects_expense() {
+    let mut s = archive_settled();
+    expense(&mut s, ALICE, ALICE, 30, abc(), vector[]);
+    abort 0
+}
+
+#[test, expected_failure(abort_code = gl::EArchived)]
+fun archived_rejects_deposit() {
+    let mut s = archive_settled();
+    deposit(&mut s, BOB, 1);
+    abort 0
+}
+
+#[test, expected_failure(abort_code = gl::EArchived)]
+fun archived_rejects_edit() {
+    let mut s = archive_settled();
+    edit(&mut s, ALICE, 0, ALICE, 30, abc(), vector[]);
+    abort 0
+}
+
+#[test, expected_failure(abort_code = gl::EArchived)]
+fun archived_rejects_proposals() {
+    let mut s = archive_settled();
+    propose_archive(&mut s, ALICE);
+    abort 0
+}
+
+#[test, expected_failure(abort_code = gl::EArchived)]
+fun archived_rejects_withdrawal_request() {
+    let mut s = archive_settled();
+    request(&mut s, ALICE, 1);
+    abort 0
+}
+
+#[test, expected_failure(abort_code = gl::EArchived)]
+fun archived_rejects_invite() {
+    let mut s = archive_settled();
+    s.next_tx(ALICE);
+    let g = s.take_shared<Group<USDC>>();
+    let inv = gl::create_invite(&g, option::none(), s.ctx());
+    transfer::public_transfer(inv, DAVE);
+    abort 0
+}
+
+#[test, expected_failure(abort_code = gl::EArchived)]
+fun archived_rejects_join_with_old_invite() {
+    let mut s = settled_setup();
+    s.next_tx(ALICE);
+    {
+        let g = s.take_shared<Group<USDC>>();
+        let inv = gl::create_invite(&g, option::none(), s.ctx());
+        transfer::public_transfer(inv, DAVE);
+        ts::return_shared(g);
+    };
+    let pid = propose_archive(&mut s, CAROL);
+    approve(&mut s, BOB, pid);
+    exec_archive(&mut s, EVE, pid);
+    s.next_tx(DAVE);
+    let mut g = s.take_shared<Group<USDC>>();
+    let inv = s.take_from_sender<Invite>();
+    gl::join(&mut g, inv, s.ctx());
+    abort 0
+}
+
+#[test, expected_failure(abort_code = gl::EArchived)]
+fun archived_rejects_leave() {
+    let mut s = archive_settled();
+    leave(&mut s, BOB);
+    abort 0
+}
+
+#[test, expected_failure(abort_code = gl::EArchived)]
+fun archived_rejects_organizer_handoff() {
+    let mut s = archive_settled();
+    s.next_tx(ALICE);
+    let mut g = s.take_shared<Group<USDC>>();
+    gl::transfer_organizer(&mut g, BOB, s.ctx());
+    abort 0
 }
