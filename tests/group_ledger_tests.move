@@ -37,11 +37,27 @@ fun expense(s: &mut Scenario, sender: address, payer: address, amount: u64, part
     id
 }
 
-fun edit(s: &mut Scenario, sender: address, id: u64, payer: address, amount: u64, parts: vector<address>, shares: vector<u64>) {
+fun propose_edit(s: &mut Scenario, sender: address, id: u64, payer: address, amount: u64, parts: vector<address>, shares: vector<u64>): u64 {
     s.next_tx(sender);
     let mut g = s.take_shared<Group<USDC>>();
-    gl::edit_expense(&mut g, id, payer, amount, parts, shares, string::utf8(b"edited"), s.ctx());
+    let pid = gl::propose_edit(&mut g, id, payer, amount, parts, shares, string::utf8(b"edited"), s.ctx());
     ts::return_shared(g);
+    pid
+}
+
+fun exec_edit(s: &mut Scenario, sender: address, pid: u64) {
+    s.next_tx(sender);
+    let mut g = s.take_shared<Group<USDC>>();
+    gl::execute_edit(&mut g, pid, s.ctx());
+    ts::return_shared(g);
+}
+
+/// Edit through a vote in a 3-member group: `sender` proposes, one other
+/// member approves (2 of 3), and a non-member executes.
+fun edit(s: &mut Scenario, sender: address, id: u64, payer: address, amount: u64, parts: vector<address>, shares: vector<u64>) {
+    let pid = propose_edit(s, sender, id, payer, amount, parts, shares);
+    approve(s, if (sender == ALICE) BOB else ALICE, pid);
+    exec_edit(s, EVE, pid);
 }
 
 fun deposit(s: &mut Scenario, sender: address, amount: u64) {
@@ -693,7 +709,7 @@ fun expense_invalidated_only_once() {
     abort 0
 }
 
-#[test, expected_failure(abort_code = gl::EInvalidationPending)]
+#[test, expected_failure(abort_code = gl::EChangePending)]
 fun one_open_invalidation_per_expense() {
     let mut s = setup();
     expense(&mut s, ALICE, ALICE, 300, abc(), vector[]);
@@ -728,42 +744,104 @@ fun invalidation_after_settlement_keeps_invariant() {
 // === Edits ===
 
 #[test]
-fun edit_by_recorder_is_exact() {
+/// Any member proposes, the majority approves, anyone executes: exact reversal + re-apply.
+fun edit_by_majority_is_exact() {
     let mut s = setup();
     let e = expense(&mut s, ALICE, ALICE, 600 * ONE, abc(), vector[]);
     expense(&mut s, BOB, BOB, 90 * ONE, abc(), vector[]);
-    // Dinner was really $300, paid by CAROL, split ALICE/BOB only.
-    edit(&mut s, ALICE, e, CAROL, 300 * ONE, vector[ALICE, BOB], vector[100 * ONE, 200 * ONE]);
+    // Dinner was really $300, paid by CAROL, split ALICE/BOB only. BOB proposes.
+    let pid = propose_edit(&mut s, BOB, e, CAROL, 300 * ONE, vector[ALICE, BOB], vector[100 * ONE, 200 * ONE]);
+    s.next_tx(ALICE);
+    {
+        let g = s.take_shared<Group<USDC>>();
+        let (payer, amt, parts, shares, _) = gl::proposal_edit(&g, pid);
+        assert!(payer == CAROL && amt == 300 * ONE && parts == vector[ALICE, BOB]);
+        assert!(shares == vector[100 * ONE, 200 * ONE]);
+        let (_, _, _, _, pending) = gl::expense_info(&g, e);
+        assert!(pending);
+        ts::return_shared(g);
+    };
+    // Nothing changes until execution.
+    check(&mut s, ALICE, false, 370 * ONE);
+    approve(&mut s, CAROL, pid);
+    exec_edit(&mut s, EVE, pid);
     // taxi: A -30, B +60, C -30; dinner': A -100, B -200, C +300
     check(&mut s, ALICE, true, 130 * ONE);
     check(&mut s, BOB, true, 140 * ONE);
     check(&mut s, CAROL, false, 270 * ONE);
     s.next_tx(ALICE);
     let g = s.take_shared<Group<USDC>>();
-    let (rec, payer, amt, _, _) = gl::expense_info(&g, e);
-    assert!(rec == ALICE && payer == CAROL && amt == 300 * ONE);
+    let (rec, payer, amt, _, pending) = gl::expense_info(&g, e);
+    assert!(rec == ALICE && payer == CAROL && amt == 300 * ONE && !pending);
     let (parts, shares) = gl::expense_split(&g, e);
     assert!(parts == vector[ALICE, BOB] && shares == vector[100 * ONE, 200 * ONE]);
+    assert!(gl::open_proposals(&g).is_empty());
     ts::return_shared(g);
     s.end();
 }
 
-#[test]
-fun edit_by_payer_allowed() {
+#[test, expected_failure(abort_code = gl::ENoMajority)]
+/// The payer alone (even as recorder) cannot change the expense.
+fun edit_without_majority_fails() {
     let mut s = setup();
-    let e = expense(&mut s, CAROL, BOB, 90, abc(), vector[]); // recorded by CAROL, paid by BOB
-    edit(&mut s, BOB, e, BOB, 60, abc(), vector[]);
-    check(&mut s, BOB, false, 40);
-    check(&mut s, ALICE, true, 20);
-    check(&mut s, CAROL, true, 20);
+    let e = expense(&mut s, ALICE, ALICE, 90, abc(), vector[]);
+    let pid = propose_edit(&mut s, ALICE, e, ALICE, 60, abc(), vector[]);
+    exec_edit(&mut s, ALICE, pid);
+    abort 0
+}
+
+#[test, expected_failure(abort_code = gl::ENoMajority)]
+fun edit_with_no_votes_fails() {
+    let mut s = setup();
+    let e = expense(&mut s, ALICE, ALICE, 90, abc(), vector[]);
+    let pid = propose_edit(&mut s, ALICE, e, ALICE, 60, abc(), vector[]);
+    vote(&mut s, BOB, pid, false);
+    exec_edit(&mut s, ALICE, pid);
+    abort 0
+}
+
+#[test]
+fun edit_rejected_by_no_votes() {
+    let mut s = setup();
+    let e = expense(&mut s, ALICE, ALICE, 90, abc(), vector[]);
+    let pid = propose_edit(&mut s, ALICE, e, ALICE, 60, abc(), vector[]);
+    vote(&mut s, BOB, pid, false);
+    vote(&mut s, CAROL, pid, false);
+    reject(&mut s, EVE, pid);
+    check(&mut s, ALICE, false, 60); // unchanged
+    // The expense can be proposed for change again.
+    propose_inval(&mut s, BOB, e);
     s.end();
 }
 
-#[test, expected_failure(abort_code = gl::ENotExpenseOwner)]
-fun edit_by_other_member_rejected() {
+#[test, expected_failure(abort_code = gl::ENotMember)]
+fun non_member_cannot_propose_edit() {
     let mut s = setup();
     let e = expense(&mut s, ALICE, ALICE, 90, abc(), vector[]);
-    edit(&mut s, BOB, e, ALICE, 60, abc(), vector[]);
+    propose_edit(&mut s, EVE, e, ALICE, 60, abc(), vector[]);
+    abort 0
+}
+
+#[test, expected_failure(abort_code = gl::EShareSumMismatch)]
+fun invalid_edit_split_rejected_at_proposal() {
+    let mut s = setup();
+    let e = expense(&mut s, ALICE, ALICE, 90, abc(), vector[]);
+    propose_edit(&mut s, BOB, e, ALICE, 60, abc(), vector[10, 10, 10]);
+    abort 0
+}
+
+#[test, expected_failure(abort_code = gl::EParticipantNotMember)]
+fun edit_split_with_non_member_rejected_at_proposal() {
+    let mut s = setup();
+    let e = expense(&mut s, ALICE, ALICE, 90, abc(), vector[]);
+    propose_edit(&mut s, BOB, e, ALICE, 60, vector[ALICE, EVE], vector[]);
+    abort 0
+}
+
+#[test, expected_failure(abort_code = gl::ENoSuchExpense)]
+fun edit_unknown_expense() {
+    let mut s = setup();
+    propose_edit(&mut s, BOB, 9, ALICE, 60, abc(), vector[]);
     abort 0
 }
 
@@ -774,16 +852,34 @@ fun edit_invalidated_expense_rejected() {
     let pid = propose_inval(&mut s, BOB, e);
     approve(&mut s, CAROL, pid);
     exec_inval(&mut s, BOB, pid);
-    edit(&mut s, ALICE, e, ALICE, 60, abc(), vector[]);
+    propose_edit(&mut s, ALICE, e, ALICE, 60, abc(), vector[]);
     abort 0
 }
 
-#[test, expected_failure(abort_code = gl::EInvalidationPending)]
+#[test, expected_failure(abort_code = gl::EChangePending)]
 fun edit_blocked_during_invalidation_vote() {
     let mut s = setup();
     let e = expense(&mut s, ALICE, ALICE, 90, abc(), vector[]);
     propose_inval(&mut s, BOB, e);
-    edit(&mut s, ALICE, e, ALICE, 60, abc(), vector[]);
+    propose_edit(&mut s, ALICE, e, ALICE, 60, abc(), vector[]);
+    abort 0
+}
+
+#[test, expected_failure(abort_code = gl::EChangePending)]
+fun invalidation_blocked_during_edit_vote() {
+    let mut s = setup();
+    let e = expense(&mut s, ALICE, ALICE, 90, abc(), vector[]);
+    propose_edit(&mut s, ALICE, e, ALICE, 60, abc(), vector[]);
+    propose_inval(&mut s, BOB, e);
+    abort 0
+}
+
+#[test, expected_failure(abort_code = gl::EChangePending)]
+fun one_open_edit_per_expense() {
+    let mut s = setup();
+    let e = expense(&mut s, ALICE, ALICE, 90, abc(), vector[]);
+    propose_edit(&mut s, ALICE, e, ALICE, 60, abc(), vector[]);
+    propose_edit(&mut s, BOB, e, ALICE, 30, abc(), vector[]);
     abort 0
 }
 
@@ -798,11 +894,85 @@ fun cancel_invalidation_unblocks_edit() {
     s.end();
 }
 
-#[test, expected_failure(abort_code = gl::EShareSumMismatch)]
-fun edit_uses_same_validation() {
+#[test, expected_failure(abort_code = gl::EProposalExpired)]
+fun expired_edit_cannot_execute() {
     let mut s = setup();
     let e = expense(&mut s, ALICE, ALICE, 90, abc(), vector[]);
-    edit(&mut s, ALICE, e, ALICE, 60, abc(), vector[10, 10, 10]);
+    let pid = propose_edit(&mut s, ALICE, e, ALICE, 60, abc(), vector[]);
+    approve(&mut s, BOB, pid);
+    advance_epochs(&mut s, 30);
+    exec_edit(&mut s, ALICE, pid);
+    abort 0
+}
+
+#[test]
+fun expired_edit_closed_unblocks_expense() {
+    let mut s = setup();
+    let e = expense(&mut s, ALICE, ALICE, 90, abc(), vector[]);
+    let pid = propose_edit(&mut s, ALICE, e, ALICE, 60, abc(), vector[]);
+    advance_epochs(&mut s, 30);
+    s.next_tx(EVE);
+    {
+        let mut g = s.take_shared<Group<USDC>>();
+        gl::close_expired(&mut g, pid, s.ctx());
+        ts::return_shared(g);
+    };
+    edit(&mut s, BOB, e, ALICE, 30, abc(), vector[]);
+    check(&mut s, ALICE, false, 20);
+    s.end();
+}
+
+#[test, expected_failure(abort_code = gl::EPartyLeft)]
+/// An original party settles and leaves after the proposal: execution fails.
+fun old_party_leaves_before_edit_executes() {
+    let mut s = setup();
+    let e = expense(&mut s, ALICE, ALICE, 100, vector[ALICE, BOB], vector[]);
+    let pid = propose_edit(&mut s, CAROL, e, ALICE, 100, vector[ALICE, CAROL], vector[]);
+    deposit(&mut s, BOB, 50);
+    leave(&mut s, BOB);
+    approve(&mut s, ALICE, pid); // 2 of 2
+    exec_edit(&mut s, EVE, pid);
+    abort 0
+}
+
+#[test, expected_failure(abort_code = gl::EPartyLeft)]
+/// A new party named in the edit leaves (and even rejoins) before execution.
+fun new_party_rejoins_before_edit_executes() {
+    let mut s = setup();
+    invite_and_join(&mut s, ALICE, DAVE);
+    let e = expense(&mut s, ALICE, ALICE, 90, abc(), vector[]);
+    let pid = propose_edit(&mut s, ALICE, e, ALICE, 80, vector[ALICE, BOB, CAROL, DAVE], vector[]);
+    leave(&mut s, DAVE);
+    invite_and_join(&mut s, BOB, DAVE);
+    approve(&mut s, BOB, pid);
+    approve(&mut s, CAROL, pid);
+    exec_edit(&mut s, EVE, pid);
+    abort 0
+}
+
+#[test]
+fun edit_proposer_leaving_closes_proposal() {
+    let mut s = setup();
+    invite_and_join(&mut s, ALICE, DAVE);
+    let e = expense(&mut s, ALICE, ALICE, 90, abc(), vector[]);
+    let pid = propose_edit(&mut s, DAVE, e, ALICE, 60, abc(), vector[]);
+    leave(&mut s, DAVE);
+    assert!(!is_open(&mut s, pid));
+    s.next_tx(ALICE);
+    let g = s.take_shared<Group<USDC>>();
+    let (_, _, _, _, pending) = gl::expense_info(&g, e);
+    assert!(!pending);
+    ts::return_shared(g);
+    s.end();
+}
+
+#[test, expected_failure(abort_code = gl::EWrongProposalKind)]
+fun cannot_execute_invalidation_as_edit() {
+    let mut s = setup();
+    let e = expense(&mut s, ALICE, ALICE, 90, abc(), vector[]);
+    let pid = propose_inval(&mut s, BOB, e);
+    approve(&mut s, CAROL, pid);
+    exec_edit(&mut s, BOB, pid);
     abort 0
 }
 
@@ -1284,7 +1454,10 @@ fun edit_resnapshots_membership() {
     let mut s = setup();
     let e = expense(&mut s, ALICE, ALICE, 90, abc(), vector[]);
     invite_and_join(&mut s, ALICE, DAVE);
-    edit(&mut s, ALICE, e, ALICE, 80, vector[ALICE, BOB, CAROL, DAVE], vector[]);
+    let ep = propose_edit(&mut s, ALICE, e, ALICE, 80, vector[ALICE, BOB, CAROL, DAVE], vector[]);
+    approve(&mut s, BOB, ep);
+    approve(&mut s, CAROL, ep); // 3 of 4
+    exec_edit(&mut s, EVE, ep);
     check(&mut s, DAVE, true, 20);
     let pid = propose_inval(&mut s, DAVE, e);
     approve(&mut s, BOB, pid);
@@ -1320,8 +1493,8 @@ fun archive_settled(): Scenario {
 #[test]
 fun archive_settled_group() {
     let mut s = settled_setup();
-    // An unrelated open proposal is closed by the archive.
-    let other = propose_inval(&mut s, ALICE, 0);
+    // An unrelated open edit proposal is closed by the archive.
+    let other = propose_edit(&mut s, ALICE, 0, ALICE, 30, abc(), vector[]);
     let pid = propose_archive(&mut s, CAROL);
     approve(&mut s, BOB, pid);
     exec_archive(&mut s, EVE, pid);
@@ -1397,7 +1570,7 @@ fun archived_rejects_deposit() {
 #[test, expected_failure(abort_code = gl::EArchived)]
 fun archived_rejects_edit() {
     let mut s = archive_settled();
-    edit(&mut s, ALICE, 0, ALICE, 30, abc(), vector[]);
+    propose_edit(&mut s, ALICE, 0, ALICE, 30, abc(), vector[]);
     abort 0
 }
 

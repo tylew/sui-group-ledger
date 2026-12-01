@@ -4,7 +4,7 @@ A small, auditable Sui Move package for group expenses: think Venmo Groups with
 Splitwise-style netting, settled in a single coin type (USDC in practice) and
 governed by majority vote.
 
-> Status: v3, unaudited, not deployed to any network.
+> Status: v4, unaudited, not deployed to any network.
 
 ## Model: expense-first netting (not a prepaid pool)
 
@@ -20,8 +20,9 @@ governed by majority vote.
    - **Withdraw:** a member with credit opens a **withdrawal request**. It pays
      out only after **majority approval**. At execution, the amount is checked
      again against their current credit and the pool balance.
-4. **Corrections:** the person who recorded an expense, or its payer, can
-   **edit** it. Any member can propose **invalidating** it, which takes effect
+4. **Corrections:** no one has unilateral power over a recorded expense, not
+   even its payer or recorder. Any member can propose an **edit** (a new
+   payer, amount and split) or an **invalidation**. Either takes effect only
    by majority vote. Both use an exact reversal of the recorded effect.
 5. **Membership:** there is no admin. The creator is the **organizer**, a
    role with no financial powers. Any member can mint a single-use **Invite**.
@@ -96,14 +97,15 @@ recomputes both totals from scratch.
 | Voting | `vote(id, approve)` casts or changes a vote: one vote per member, either yes or no. Casting the same vote twice aborts with `EAlreadyApproved`. `retract_vote(id)` removes the sender's vote (`ENoVote` if they had none). Only members can vote. |
 | Expiry | `expires_epoch = creation epoch + PROPOSAL_TTL_EPOCHS` (30), fixed at creation. Once `epoch >= expires_epoch`, the proposal can't be voted on or executed (`EProposalExpired`). **Anyone** can call `close_expired` to free its slot. Until then it simply counts as dead. |
 | Cancel | The proposer can cancel their own open proposal. |
-| Invalidation | Any member calls `propose_invalidation(expense_id)`. Once it passes, **anyone** can call `execute_invalidation`, which exactly reverses the stored effect. An expense can be invalidated only once, and only one invalidation vote can be open per expense. |
-| Edit | The expense's recorder or payer calls `edit_expense`: exact reversal, then re-apply, with the same checks as `add_expense`. Edits are blocked while an invalidation vote is open. Closing that vote (cancelled, rejected or expired) unblocks them. |
+| Invalidation | Any member calls `propose_invalidation(expense_id)`. Once it passes, **anyone** can call `execute_invalidation`, which exactly reverses the stored effect. An expense can be invalidated only once, and an invalidated expense can't be edited. |
+| Edit | Any member calls `propose_edit(expense_id, payer, amount, participants, exact_shares, description)`. The new split is **validated at proposal time** with the same rules as `add_expense`, the original parties must still be in the same membership, and the result is stored in the proposal. Voting, expiry and rejection work as for every proposal. Once it passes, **anyone** can call `execute_edit`. It checks again that the group is not archived and that every old **and** new party is still in the same membership (`EPartyLeft`), then reverses the old effect exactly and applies the stored new one. |
+| One change at a time | Each expense allows only one open edit **or** invalidation proposal (`EChangePending`). Closing it (executed, cancelled, rejected, expired, proposer left, or archive) unblocks the expense. |
 | Withdrawal | **Always** needs a majority; there are no exceptions. `request_withdrawal(amount)` requires `amount ≤ credit`. After it passes, the **requester** calls `execute_withdrawal`, which checks credit and pool again before paying out. |
 | Archive | Any member calls `propose_archive()`. Once it passes, **anyone** can call `execute_archive`. At execution it checks that the pool is 0 (`EPoolNotEmpty`) and every net is 0 (`ENonZeroNets`). It then closes all other open proposals, sets `archived = true` and emits `GroupArchived`. The object is **flagged, not deleted**, so history and views stay readable. |
 | Frozen group | Once archived, every state-changing function aborts with `EArchived`: expenses, edits, deposits, proposals, votes, execution, invites, `join` (even with an older invite), `leave`, and organizer handoff. |
 | Invites | Any member calls `create_invite(expires_epoch: Option<u64>)` and gets back a single-use, transferable `Invite` tied to the group's ID. `join(invite)` uses it up. |
 | Leaving | `leave()` requires a net of exactly 0 and at least one other member. The leaver's open proposals are closed, and their yes **and** no votes are removed from everyone else's proposals. |
-| Rejoin lock | Each membership gets a sequence number from `join_seq`. Every expense records `member_seq`, the value of `join_seq` when its current effect was applied. A reversal requires every party to be a member with `joined_seq < member_seq`, so anyone who left (and maybe rejoined) since then makes the expense **permanently locked** (`EPartyLeft`). An edit refreshes `member_seq`, because the edited effect only involves current members. |
+| Rejoin lock | Each membership gets a sequence number from `join_seq`. Every expense records `member_seq`, the value of `join_seq` when its current effect was applied. A reversal requires every party to be a member with `joined_seq < member_seq`, so anyone who left (and maybe rejoined) since then makes the expense **permanently locked** (`EPartyLeft`). An executed edit refreshes `member_seq`. The edit proposal also snapshots `join_seq`, so a new party who leaves or rejoins before execution makes the edit fail. |
 | Organizer | The creator, with no financial powers. `transfer_organizer(to)` hands the role off. If the organizer leaves, the role passes to the earliest-joined remaining member. |
 
 ## Design decisions
@@ -163,7 +165,7 @@ recomputes both totals from scratch.
 | Function | Who | Effect |
 |---|---|---|
 | `add_expense<T>(g, payer, amount, participants, exact_shares, description, ctx): u64` | member | Records an expense and returns its ID. An empty `exact_shares` means an equal split. |
-| `edit_expense<T>(g, id, payer, amount, participants, exact_shares, description, ctx)` | recorder or payer | Exact reversal, then re-apply. |
+| `propose_edit<T>(g, expense_id, payer, amount, participants, exact_shares, description, ctx): u64` | member | Validates the new split and opens an edit vote. |
 
 ### Votes and settlement
 | Function | Who | Effect |
@@ -171,6 +173,7 @@ recomputes both totals from scratch.
 | `propose_invalidation<T>(g, expense_id, ctx): u64` | member | Opens an invalidation vote. |
 | `request_withdrawal<T>(g, amount, ctx): u64` | member with credit | Opens a withdrawal request. |
 | `propose_archive<T>(g, ctx): u64` | member | Opens an archive vote. |
+| `execute_edit<T>(g, proposal_id, ctx)` | anyone | Requires a pass, not expired, and all parties present; reverses and re-applies. |
 | `vote<T>(g, proposal_id, approve: bool, ctx)` | member | Casts or changes a yes or no vote. |
 | `retract_vote<T>(g, proposal_id, ctx)` | voter | Removes their vote. |
 | `cancel_proposal<T>(g, proposal_id, ctx)` | proposer | Closes the proposal. |
@@ -189,7 +192,8 @@ recomputes both totals from scratch.
   `total_withdrawn`.
 - **Expenses:** `expense_count`, `expense_info`, `expense_split`,
   `equal_shares`.
-- **Proposals:** `open_proposals`, `proposal_info` (returns kind, proposer,
+- **Proposals:** `open_proposals`, `proposal_edit` (the stored new payer,
+  amount, participants, shares and description), `proposal_info` (returns kind, proposer,
   expense_id, amount, yes, no, expires_epoch), `has_majority`, `is_rejected`,
   `is_expired`, `proposal_ttl_epochs`.
 - **Invites:** `invite_group_id`.
@@ -205,9 +209,9 @@ recomputes both totals from scratch.
 | `InviteCreated` | `group_id, invite_id, created_by` |
 | `OrganizerChanged` | `group_id, from, to` |
 | `ExpenseRecorded` | `group_id, expense_id, recorded_by, payer, amount, participants, shares, description` |
-| `ExpenseEdited` | `group_id, expense_id, edited_by, old_payer, old_amount, payer, amount, participants, shares, description` |
+| `ExpenseEdited` | `group_id, expense_id, proposal_id, proposed_by, old_payer, old_amount, payer, amount, participants, shares, description` |
 | `ExpenseInvalidated` | `group_id, expense_id, proposal_id` |
-| `ProposalCreated` | `group_id, proposal_id, kind (0 = invalidate, 1 = withdraw, 2 = archive), proposer, expense_id, amount, expires_epoch` |
+| `ProposalCreated` | `group_id, proposal_id, kind (0 = invalidate, 1 = withdraw, 2 = archive, 3 = edit), proposer, expense_id, amount, expires_epoch` |
 | `VoteCast` | `group_id, proposal_id, voter, vote (0 = retracted, 1 = yes, 2 = no), yes, no, member_count` |
 | `ProposalClosed` | `group_id, proposal_id, status` (0 = cancelled, 1 = executed, 2 = rejected, 3 = expired, 4 = proposer left, 5 = closed by archive) |
 | `GroupArchived` | `group_id, proposal_id` |
@@ -234,9 +238,9 @@ recomputes both totals from scratch.
 | 15 | `EInvariant` | Internal invariant violated (unreachable) |
 | 16 | `EGroupFull` | 256 members reached |
 | 17 | `ENoSuchExpense` | Unknown expense ID |
-| 18 | `ENotExpenseOwner` | Edit attempted by someone who is neither recorder nor payer |
+| 18 | `ENotExpenseOwner` | Retired in v4 (direct edits were removed); the number stays reserved |
 | 19 | `EExpenseInvalidated` | Expense already invalidated |
-| 20 | `EInvalidationPending` | An invalidation vote is already open |
+| 20 | `EChangePending` | An edit or invalidation proposal is already open for this expense (renamed from `EInvalidationPending`) |
 | 21 | `EPartyLeft` | An expense party has left since the effect was applied (even if they rejoined), so the expense is locked |
 | 22 | `ENoSuchProposal` | Unknown or closed proposal |
 | 23 | `EAlreadyApproved` | Same vote cast twice |
@@ -260,8 +264,10 @@ recomputes both totals from scratch.
 - One coin type per group (`Group<T>`). Amounts are in base units (USDC: 6
   decimals, so `1_000_000` = $1).
 - Recording an expense needs no vote; members trust each other, as in
-  Splitwise. The majority vote is the remedy for a bad expense, and it also
-  gates every payout. A fake expense can therefore inflate someone's credit,
+  Splitwise. After that, nobody, including the payer and the recorder, can
+  change or reverse it alone: edits and invalidations both need a majority.
+  The majority vote is the remedy for a bad expense, and it also gates every
+  payout. A fake expense can therefore inflate someone's credit,
   but cannot move money without a majority.
 - Epochs on Sui mainnet are about 24 hours, so 30 epochs is about a month.
 
@@ -291,7 +297,7 @@ sui move build
 sui move test
 ```
 
-Tested with `sui 1.84.2`. 103 unit tests cover:
+Tested with `sui 1.84.2`. 115 unit tests cover:
 - split math and rounding dust
 - the $600 dinner, plus a follow-up taxi from a different payer
 - prepaying (overpaying), then withdrawing it back
@@ -299,7 +305,10 @@ Tested with `sui 1.84.2`. 103 unit tests cover:
   execution-time checks on credit and pool
 - invalidation with and without a majority, once only, and with a vote
   already open
-- edits by the recorder, by the payer, and by an unauthorized member
+- edits by majority vote: execution, no majority, rejection, a non-member
+  proposer, an invalid split rejected at proposal time, a party leaving or
+  rejoining before execution, expiry, and conflicts with an open edit or
+  invalidation
 - invites: joining, single use, expiry, and the wrong group
 - leaving at zero versus non-zero, plus vote and proposal cleanup
 - organizer handoff

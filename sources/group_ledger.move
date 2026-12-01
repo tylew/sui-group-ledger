@@ -1,4 +1,4 @@
-/// Group expense ledger v3: expense-first netting (Splitwise-style) with
+/// Group expense ledger v4: expense-first netting (Splitwise-style) with
 /// asynchronous on-chain settlement in one coin type `T` (USDC in practice),
 /// governed by majority vote. There is no admin, only an `organizer` with
 /// no financial powers.
@@ -11,8 +11,9 @@
 ///   becomes credit (a prepayment).
 /// - Withdrawals are requests that need majority approval. At execution the
 ///   amount is re-checked against current credit and the pool balance.
-/// - Expenses can be edited by their recorder or payer (exact reversal +
-///   re-apply), or invalidated by majority vote (exact reversal).
+/// - No one has unilateral power over recorded expenses: edits (exact
+///   reversal + re-apply) and invalidations (exact reversal) both need a
+///   majority vote.
 /// - Members join with single-use `Invite` objects that any member can mint,
 ///   and can leave only at net exactly 0. Expenses from an earlier membership
 ///   of a member who left (even if they rejoined) stay locked.
@@ -53,9 +54,12 @@ const EInsufficientPool: u64 = 14;
 const EInvariant: u64 = 15;
 const EGroupFull: u64 = 16;
 const ENoSuchExpense: u64 = 17;
+/// Retired in v4 (direct edits were removed); code kept reserved.
+#[allow(unused_const)]
 const ENotExpenseOwner: u64 = 18;
 const EExpenseInvalidated: u64 = 19;
-const EInvalidationPending: u64 = 20;
+/// An edit or invalidation proposal is already open for this expense.
+const EChangePending: u64 = 20;
 const EPartyLeft: u64 = 21;
 const ENoSuchProposal: u64 = 22;
 /// Sender already cast this same vote.
@@ -90,6 +94,7 @@ const PROPOSAL_TTL_EPOCHS: u64 = 30;
 const KIND_INVALIDATE: u8 = 0;
 const KIND_WITHDRAW: u8 = 1;
 const KIND_ARCHIVE: u8 = 2;
+const KIND_EDIT: u8 = 3;
 
 // ProposalClosed.status values.
 const STATUS_CANCELLED: u8 = 0;
@@ -121,21 +126,35 @@ public struct Expense has drop, store {
     shares: vector<u64>,
     description: String,
     invalidated: bool,
-    /// True while an invalidation proposal is open (edits are blocked).
-    invalidation_pending: bool,
+    /// True while an edit or invalidation proposal is open for this expense.
+    change_pending: bool,
     /// Group join sequence when the current effect was applied. A party whose
     /// join sequence is >= this has left (and maybe rejoined) since: locked.
     member_seq: u64,
 }
 
-/// A majority-vote proposal: invalidate an expense, withdraw, or archive.
+/// The replacement effect of a proposed edit, validated at proposal time.
+public struct EditSpec has copy, drop, store {
+    payer: address,
+    amount: u64,
+    participants: vector<address>,
+    shares: vector<u64>,
+    description: String,
+    /// Group join sequence at proposal time; new parties must still be in
+    /// the same membership at execution.
+    member_seq: u64,
+}
+
+/// A majority-vote proposal: invalidate or edit an expense, withdraw, or archive.
 public struct Proposal has drop, store {
     kind: u8,
     proposer: address,
-    /// KIND_INVALIDATE only.
+    /// KIND_INVALIDATE and KIND_EDIT.
     expense_id: u64,
-    /// KIND_WITHDRAW only.
+    /// KIND_WITHDRAW (amount to withdraw) and KIND_EDIT (new amount).
     amount: u64,
+    /// KIND_EDIT only.
+    edit: Option<EditSpec>,
     /// Yes voters (the proposer is included automatically).
     yes: vector<address>,
     /// No voters.
@@ -197,7 +216,8 @@ public struct ExpenseRecorded has copy, drop {
 public struct ExpenseEdited has copy, drop {
     group_id: ID,
     expense_id: u64,
-    edited_by: address,
+    proposal_id: u64,
+    proposed_by: address,
     old_payer: address,
     old_amount: u64,
     payer: address,
@@ -378,7 +398,7 @@ public fun add_expense<T>(
         shares,
         description,
         invalidated: false,
-        invalidation_pending: false,
+        change_pending: false,
         member_seq: group.join_seq,
     });
     assert_invariant(group);
@@ -393,57 +413,6 @@ public fun add_expense<T>(
         description,
     });
     expense_id
-}
-
-/// The recorder or payer of an expense edits it: the exact old effect is
-/// reversed, then the new one is applied (same validation as add_expense).
-/// Blocked if the expense is invalidated, has an open invalidation vote, or
-/// any original party has left since it was applied (even if they rejoined).
-public fun edit_expense<T>(
-    group: &mut Group<T>,
-    expense_id: u64,
-    payer: address,
-    amount: u64,
-    participants: vector<address>,
-    exact_shares: vector<u64>,
-    description: String,
-    ctx: &TxContext,
-) {
-    assert_active(group);
-    let sender = ctx.sender();
-    assert_member(group, sender);
-    assert!(group.expenses.contains(expense_id), ENoSuchExpense);
-    let e = &group.expenses[expense_id];
-    assert!(sender == e.recorded_by || sender == e.payer, ENotExpenseOwner);
-    assert!(!e.invalidated, EExpenseInvalidated);
-    assert!(!e.invalidation_pending, EInvalidationPending);
-    let (old_payer, old_amount, old_parts, old_shares, seq) = (e.payer, e.amount, e.participants, e.shares, e.member_seq);
-    assert_parties_present(group, old_payer, &old_parts, seq);
-
-    let shares = validate_split(group, payer, amount, &participants, exact_shares);
-    apply_expense(group, old_payer, old_amount, &old_parts, &old_shares, true);
-    apply_expense(group, payer, amount, &participants, &shares, false);
-
-    let e = &mut group.expenses[expense_id];
-    e.payer = payer;
-    e.amount = amount;
-    e.participants = participants;
-    e.shares = shares;
-    e.description = description;
-    e.member_seq = group.join_seq;
-    assert_invariant(group);
-    event::emit(ExpenseEdited {
-        group_id: object::id(group),
-        expense_id,
-        edited_by: sender,
-        old_payer,
-        old_amount,
-        payer,
-        amount,
-        participants,
-        shares,
-        description,
-    });
 }
 
 /// Equal split shares: base = amount / n; the first (amount % n) get +1.
@@ -527,9 +496,38 @@ public fun propose_invalidation<T>(group: &mut Group<T>, expense_id: u64, ctx: &
     assert!(group.expenses.contains(expense_id), ENoSuchExpense);
     let e = &mut group.expenses[expense_id];
     assert!(!e.invalidated, EExpenseInvalidated);
-    assert!(!e.invalidation_pending, EInvalidationPending);
-    e.invalidation_pending = true;
-    new_proposal(group, KIND_INVALIDATE, expense_id, 0, ctx)
+    assert!(!e.change_pending, EChangePending);
+    e.change_pending = true;
+    new_proposal(group, KIND_INVALIDATE, expense_id, 0, option::none(), ctx)
+}
+
+/// Propose replacing an expense's effect with a new payer, amount and split.
+/// The new split is validated now with the same rules as add_expense, and
+/// every original party must still be in the same membership. The proposer
+/// automatically votes yes. Only one edit or invalidation proposal may be
+/// open per expense.
+public fun propose_edit<T>(
+    group: &mut Group<T>,
+    expense_id: u64,
+    payer: address,
+    amount: u64,
+    participants: vector<address>,
+    exact_shares: vector<u64>,
+    description: String,
+    ctx: &TxContext,
+): u64 {
+    assert_active(group);
+    assert_member(group, ctx.sender());
+    assert!(group.expenses.contains(expense_id), ENoSuchExpense);
+    let e = &group.expenses[expense_id];
+    assert!(!e.invalidated, EExpenseInvalidated);
+    assert!(!e.change_pending, EChangePending);
+    let (old_payer, old_parts, seq) = (e.payer, e.participants, e.member_seq);
+    assert_parties_present(group, old_payer, &old_parts, seq);
+    let shares = validate_split(group, payer, amount, &participants, exact_shares);
+    group.expenses[expense_id].change_pending = true;
+    let spec = EditSpec { payer, amount, participants, shares, description, member_seq: group.join_seq };
+    new_proposal(group, KIND_EDIT, expense_id, amount, option::some(spec), ctx)
 }
 
 /// A member requests to withdraw `amount` (<= current credit). Majority
@@ -539,14 +537,14 @@ public fun request_withdrawal<T>(group: &mut Group<T>, amount: u64, ctx: &TxCont
     assert_member(group, ctx.sender());
     assert!(amount > 0, EZeroAmount);
     assert!(amount <= credit_of(group, ctx.sender()), EWithdrawExceedsCredit);
-    new_proposal(group, KIND_WITHDRAW, 0, amount, ctx)
+    new_proposal(group, KIND_WITHDRAW, 0, amount, option::none(), ctx)
 }
 
 /// Propose archiving the group (see execute_archive).
 public fun propose_archive<T>(group: &mut Group<T>, ctx: &TxContext): u64 {
     assert_active(group);
     assert_member(group, ctx.sender());
-    new_proposal(group, KIND_ARCHIVE, 0, 0, ctx)
+    new_proposal(group, KIND_ARCHIVE, 0, 0, option::none(), ctx)
 }
 
 /// Cast or change a vote (`approve` = yes/no). One vote per member; casting
@@ -607,6 +605,45 @@ public fun execute_invalidation<T>(group: &mut Group<T>, proposal_id: u64, ctx: 
     event::emit(ExpenseInvalidated { group_id: object::id(group), expense_id, proposal_id });
 }
 
+/// Anyone executes an approved, unexpired edit. All old and new parties must
+/// still be in the same membership; then the old effect is exactly reversed
+/// and the proposed one applied.
+public fun execute_edit<T>(group: &mut Group<T>, proposal_id: u64, ctx: &TxContext) {
+    assert_executable(group, proposal_id, KIND_EDIT, ctx);
+    let p = &group.proposals[proposal_id];
+    let (expense_id, proposed_by, spec) = (p.expense_id, p.proposer, *p.edit.borrow());
+    let e = &group.expenses[expense_id];
+    let (old_payer, old_amount, old_parts, old_shares, old_seq) = (e.payer, e.amount, e.participants, e.shares, e.member_seq);
+    assert_parties_present(group, old_payer, &old_parts, old_seq);
+    assert_parties_present(group, spec.payer, &spec.participants, spec.member_seq);
+
+    apply_expense(group, old_payer, old_amount, &old_parts, &old_shares, true);
+    apply_expense(group, spec.payer, spec.amount, &spec.participants, &spec.shares, false);
+    close_proposal(group, proposal_id, STATUS_EXECUTED);
+    let seq = group.join_seq;
+    let e = &mut group.expenses[expense_id];
+    e.payer = spec.payer;
+    e.amount = spec.amount;
+    e.participants = spec.participants;
+    e.shares = spec.shares;
+    e.description = spec.description;
+    e.member_seq = seq;
+    assert_invariant(group);
+    event::emit(ExpenseEdited {
+        group_id: object::id(group),
+        expense_id,
+        proposal_id,
+        proposed_by,
+        old_payer,
+        old_amount,
+        payer: spec.payer,
+        amount: spec.amount,
+        participants: spec.participants,
+        shares: spec.shares,
+        description: spec.description,
+    });
+}
+
 /// The requester executes an approved, unexpired withdrawal. The amount is
 /// re-checked against current credit and the pool balance.
 public fun execute_withdrawal<T>(group: &mut Group<T>, proposal_id: u64, ctx: &mut TxContext): Coin<T> {
@@ -649,13 +686,20 @@ public fun execute_archive<T>(group: &mut Group<T>, proposal_id: u64, ctx: &TxCo
     event::emit(GroupArchived { group_id: object::id(group), proposal_id });
 }
 
-fun new_proposal<T>(group: &mut Group<T>, kind: u8, expense_id: u64, amount: u64, ctx: &TxContext): u64 {
+fun new_proposal<T>(
+    group: &mut Group<T>,
+    kind: u8,
+    expense_id: u64,
+    amount: u64,
+    edit: Option<EditSpec>,
+    ctx: &TxContext,
+): u64 {
     assert!(group.open_proposals.length() < MAX_OPEN_PROPOSALS, ETooManyProposals);
     let proposer = ctx.sender();
     let proposal_id = group.proposal_count;
     group.proposal_count = proposal_id + 1;
     let expires_epoch = ctx.epoch() + PROPOSAL_TTL_EPOCHS;
-    group.proposals.add(proposal_id, Proposal { kind, proposer, expense_id, amount, yes: vector[proposer], no: vector[], expires_epoch });
+    group.proposals.add(proposal_id, Proposal { kind, proposer, expense_id, amount, edit, yes: vector[proposer], no: vector[], expires_epoch });
     group.open_proposals.push_back(proposal_id);
     event::emit(ProposalCreated { group_id: object::id(group), proposal_id, kind, proposer, expense_id, amount, expires_epoch });
     proposal_id
@@ -665,7 +709,7 @@ fun close_proposal<T>(group: &mut Group<T>, proposal_id: u64, status: u8) {
     let p = group.proposals.remove(proposal_id);
     let (_, i) = group.open_proposals.index_of(&proposal_id);
     group.open_proposals.remove(i);
-    if (p.kind == KIND_INVALIDATE) group.expenses[p.expense_id].invalidation_pending = false;
+    if (p.kind == KIND_INVALIDATE || p.kind == KIND_EDIT) group.expenses[p.expense_id].change_pending = false;
     event::emit(ProposalClosed { group_id: object::id(group), proposal_id, status });
 }
 
@@ -827,11 +871,11 @@ public fun total_withdrawn<T>(group: &Group<T>): u128 { group.total_withdrawn }
 public fun expense_count<T>(group: &Group<T>): u64 { group.expense_count }
 public fun open_proposals<T>(group: &Group<T>): vector<u64> { group.open_proposals }
 
-/// (recorded_by, payer, amount, invalidated, invalidation_pending)
+/// (recorded_by, payer, amount, invalidated, change_pending)
 public fun expense_info<T>(group: &Group<T>, expense_id: u64): (address, address, u64, bool, bool) {
     assert!(group.expenses.contains(expense_id), ENoSuchExpense);
     let e = &group.expenses[expense_id];
-    (e.recorded_by, e.payer, e.amount, e.invalidated, e.invalidation_pending)
+    (e.recorded_by, e.payer, e.amount, e.invalidated, e.change_pending)
 }
 
 /// (participants, shares) as currently recorded.
@@ -846,6 +890,16 @@ public fun proposal_info<T>(group: &Group<T>, proposal_id: u64): (u8, address, u
     assert!(group.proposals.contains(proposal_id), ENoSuchProposal);
     let p = &group.proposals[proposal_id];
     (p.kind, p.proposer, p.expense_id, p.amount, p.yes, p.no, p.expires_epoch)
+}
+
+/// Proposed replacement of an edit proposal:
+/// (payer, amount, participants, shares, description).
+public fun proposal_edit<T>(group: &Group<T>, proposal_id: u64): (address, u64, vector<address>, vector<u64>, String) {
+    assert!(group.proposals.contains(proposal_id), ENoSuchProposal);
+    let p = &group.proposals[proposal_id];
+    assert!(p.kind == KIND_EDIT, EWrongProposalKind);
+    let s = p.edit.borrow();
+    (s.payer, s.amount, s.participants, s.shares, s.description)
 }
 
 /// Passes: yes * 2 > current member count.
