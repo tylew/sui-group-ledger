@@ -271,6 +271,18 @@ recomputes both totals from scratch.
 2. **Leftover funds after a lock:** if a locked expense was wrong, the only
    fix is a new correcting expense. Is that acceptable?
 
+## Future expansion / monetization
+Nothing here is implemented; these are documented options only.
+- **Protocol yield vault (not planned):** idle group USDC could be lent to a
+  Sui lender such as Suilend, with the protocol keeping the yield while
+  members' balances stay exact. The full design, risks, sources and legal
+  questions are in [docs/yield-vault-expansion.md](docs/yield-vault-expansion.md).
+  It is not planned for deployment: at about $26k a year per $1M of idle
+  funds, revenue would not cover audit and risk costs at realistic scale.
+- **Simpler alternative:** a small flat fee on deposits or withdrawals. It
+  needs no third-party integration, carries no lending risk, and is easy to
+  disclose and audit.
+
 ## Build and test
 
 ```bash
